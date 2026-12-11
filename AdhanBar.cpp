@@ -56,6 +56,7 @@ constexpr int kSettingsLanguageCombo = 2008;
 constexpr int kSettingsFontSizeEdit = 2009;
 constexpr int kSettingsCountryEdit = 2010;
 constexpr int kSettingsMethodEdit = 2011;
+constexpr int kSettingsRunAtStartup = 2012;
 
 enum class UiLanguage
 {
@@ -82,6 +83,7 @@ HWND g_languageCombo{};
 HWND g_fontSizeEdit{};
 HWND g_countryEdit{};
 HWND g_methodEdit{};
+HWND g_runAtStartupCheckbox{};
 HWND g_cityLabel{};
 HWND g_countryLabel{};
 HWND g_methodLabel{};
@@ -102,6 +104,7 @@ bool g_trayAdded{};
 bool g_prayerTimesLoaded{};
 bool g_prayerRequestInFlight{};
 bool g_settingsLoadFailed{};
+bool g_runAtStartup{};
 bool g_flashActive{};
 bool g_flashVisible{};
 LONG g_requestGeneration{};
@@ -605,6 +608,80 @@ void LoadSettings()
     }
     else if (contents.find("\"FontSizePt\"") != std::string::npos)
         g_settingsLoadFailed = true;
+
+    size_t startupPosition = contents.find("\"RunAtStartup\"");
+    if (startupPosition != std::string::npos)
+    {
+        startupPosition = contents.find(':', startupPosition);
+        if (startupPosition == std::string::npos)
+            g_settingsLoadFailed = true;
+        else
+        {
+            startupPosition = contents.find_first_not_of(" \t\r\n", startupPosition + 1);
+            bool validBoolean = false;
+            bool loadedRunAtStartup = false;
+            if (startupPosition < contents.size() && contents.compare(startupPosition, 4, "true") == 0)
+            {
+                startupPosition += 4;
+                loadedRunAtStartup = true;
+                validBoolean = true;
+            }
+            else if (startupPosition < contents.size() && contents.compare(startupPosition, 5, "false") == 0)
+            {
+                startupPosition += 5;
+                validBoolean = true;
+            }
+            if (validBoolean)
+            {
+                while (startupPosition < contents.size()
+                    && std::isspace(static_cast<unsigned char>(contents[startupPosition])))
+                    ++startupPosition;
+                validBoolean = startupPosition == contents.size()
+                    || contents[startupPosition] == ',' || contents[startupPosition] == '}';
+            }
+            if (validBoolean)
+                g_runAtStartup = loadedRunAtStartup;
+            else
+                g_settingsLoadFailed = true;
+        }
+    }
+}
+
+bool SetRunAtStartup(bool enabled)
+{
+    HKEY key = nullptr;
+    LONG result = RegCreateKeyExW(HKEY_CURRENT_USER,
+        L"Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+        0, nullptr, 0, KEY_SET_VALUE, nullptr, &key, nullptr);
+    if (result != ERROR_SUCCESS)
+        return false;
+
+    if (!enabled)
+    {
+        result = RegDeleteValueW(key, L"AdhanBar");
+        if (result != ERROR_SUCCESS && result != ERROR_FILE_NOT_FOUND)
+        {
+            RegCloseKey(key);
+            return false;
+        }
+        RegCloseKey(key);
+        return true;
+    }
+
+    wchar_t executablePath[MAX_PATH]{};
+    DWORD pathLength = GetModuleFileNameW(nullptr, executablePath, MAX_PATH);
+    if (pathLength == 0 || pathLength >= MAX_PATH)
+    {
+        RegCloseKey(key);
+        return false;
+    }
+
+    std::wstring runValue = L"\"" + std::wstring(executablePath) + L"\"";
+    result = RegSetValueExW(key, L"AdhanBar", 0, REG_SZ,
+        reinterpret_cast<const BYTE*>(runValue.c_str()),
+        static_cast<DWORD>((runValue.size() + 1) * sizeof(wchar_t)));
+    RegCloseKey(key);
+    return result == ERROR_SUCCESS;
 }
 
 bool SaveSettings()
@@ -629,7 +706,8 @@ bool SaveSettings()
         + "\",\"BackgroundTransparency\":" + std::to_string(g_backgroundTransparencyPercent)
         + ",\"BackgroundOpacity\":" + std::to_string(100 - g_backgroundTransparencyPercent)
         + ",\"Language\":\"" + (g_language == UiLanguage::English ? "en" : "id")
-        + "\",\"FontSizePt\":" + std::to_string(g_widgetFontSizePt) + "}\n";
+        + "\",\"FontSizePt\":" + std::to_string(g_widgetFontSizePt)
+        + ",\"RunAtStartup\":" + (g_runAtStartup ? "true" : "false") + "}\n";
     return WriteWholeFile(g_settingsPath, contents);
 }
 
@@ -1151,6 +1229,8 @@ void UpdateSettingsLanguage(HWND window, UiLanguage language)
     SetWindowTextW(g_languageLabel, UiTextForLanguage(language, L"Bahasa:", L"Language:"));
     SetWindowTextW(g_fontSizeLabel, UiTextForLanguage(language,
         L"Ukuran font (pt):", L"Font size (pt):"));
+    SetWindowTextW(g_runAtStartupCheckbox,
+        UiTextForLanguage(language, L"Jalankan saat Windows dimulai", L"Run at Windows startup"));
     SetWindowTextW(g_positionHint, UiTextForLanguage(language,
         L"Posisi: 0 = tengah area kanan; positif ke kiri, negatif ke kanan.",
         L"Position: 0 = center of right area; positive left, negative right."));
@@ -1298,13 +1378,26 @@ void SaveSettingsFromDialog(HWND window)
     g_backgroundTransparencyPercent = static_cast<int>(parsedTransparency);
     g_language = newLanguage;
     g_widgetFontSizePt = static_cast<int>(parsedFontSize);
+    bool previousRunAtStartup = g_runAtStartup;
+    g_runAtStartup = SendMessageW(g_runAtStartupCheckbox, BM_GETCHECK, 0, 0) == BST_CHECKED;
     HFONT previousFont = g_font;
     g_font = newFont;
     if (previousFont)
         DeleteObject(previousFont);
-    if (!SaveSettings())
+    if (!SetRunAtStartup(g_runAtStartup))
+    {
+        g_runAtStartup = previousRunAtStartup;
+        ShowBalloon(UiText(L"Mulai otomatis gagal", L"Startup setting failed"),
+            UiText(L"Windows tidak dapat memperbarui pengaturan mulai otomatis.",
+                L"Windows could not update the startup setting."), NIIF_ERROR);
+    }
+    else if (!SaveSettings())
+    {
+        SetRunAtStartup(previousRunAtStartup);
+        g_runAtStartup = previousRunAtStartup;
         ShowBalloon(UiText(L"Pengaturan tidak tersimpan", L"Settings not saved"),
             UiText(L"Pengaturan widget tidak dapat disimpan.", L"Could not save widget settings."), NIIF_ERROR);
+    }
 
     if (cityChanged)
         g_pendingCity = std::move(newCity);
@@ -1404,10 +1497,15 @@ LRESULT CALLBACK SettingsWindowProc(HWND window, UINT message, WPARAM wParam, LP
             UiText(L"100% = latar bening; 0% = solid. Teks tetap terlihat.",
                 L"100% = transparent background; 0% = solid. Text stays visible."),
             0, 20, 374, 475, 22, 0);
+        g_runAtStartupCheckbox = CreateSettingsControl(window, L"BUTTON",
+            UiText(L"Jalankan saat Windows dimulai", L"Run at Windows startup"),
+            BS_AUTOCHECKBOX | WS_TABSTOP, 20, 398, 475, 24, kSettingsRunAtStartup);
+        SendMessageW(g_runAtStartupCheckbox, BM_SETCHECK,
+            g_runAtStartup ? BST_CHECKED : BST_UNCHECKED, 0);
         g_saveButton = CreateSettingsControl(window, L"BUTTON", UiText(L"Simpan", L"Save"),
-            BS_DEFPUSHBUTTON | WS_TABSTOP, 330, 420, 78, 30, kSettingsSave);
+            BS_DEFPUSHBUTTON | WS_TABSTOP, 330, 440, 78, 30, kSettingsSave);
         g_cancelButton = CreateSettingsControl(window, L"BUTTON", UiText(L"Batal", L"Cancel"),
-            BS_PUSHBUTTON | WS_TABSTOP, 418, 420, 78, 30, kSettingsCancel);
+            BS_PUSHBUTTON | WS_TABSTOP, 418, 440, 78, 30, kSettingsCancel);
         return 0;
     }
 
@@ -1490,6 +1588,7 @@ LRESULT CALLBACK SettingsWindowProc(HWND window, UINT message, WPARAM wParam, LP
         g_fontSizeLabel = nullptr;
         g_positionHint = nullptr;
         g_transparencyHint = nullptr;
+        g_runAtStartupCheckbox = nullptr;
         g_chooseColorButton = nullptr;
         g_saveButton = nullptr;
         g_cancelButton = nullptr;
@@ -1524,7 +1623,7 @@ void OpenSettingsWindow()
             ? L"AdhanBar - Settings"
             : L"AdhanBar - Pengaturan",
         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
-        CW_USEDEFAULT, CW_USEDEFAULT, 520, 490,
+        CW_USEDEFAULT, CW_USEDEFAULT, 520, 510,
         nullptr, nullptr, g_instance, nullptr);
     if (!g_settingsWindow)
     {
@@ -1540,7 +1639,7 @@ void OpenSettingsWindow()
     RECT workArea{};
     SystemParametersInfoW(SPI_GETWORKAREA, 0, &workArea, 0);
     int width = MulDiv(520, static_cast<int>(dpi), 96);
-    int height = MulDiv(490, static_cast<int>(dpi), 96);
+    int height = MulDiv(510, static_cast<int>(dpi), 96);
     SetWindowPos(g_settingsWindow, HWND_TOPMOST,
         workArea.left + ((workArea.right - workArea.left) - width) / 2,
         workArea.top + ((workArea.bottom - workArea.top) - height) / 2,
